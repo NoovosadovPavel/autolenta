@@ -10,10 +10,10 @@ import time
 import httpx
 
 from .config import Config, load_config
-from .fetch import Item, fetch_all
+from .fetch import USER_AGENT, Item, fetch_all, fetch_image
 from .format import make_post
 from .store import SeenStore, load_seen, normalize_link, save_seen
-from .telegram import TelegramError, send_message
+from .telegram import TelegramError, send_message, send_photo
 
 log = logging.getLogger("autolenta")
 
@@ -36,15 +36,32 @@ async def _publish(
     dry_run: bool,
 ) -> bool:
     text = make_post(item.title, item.summary, item.link, item.source)
+    image = item.image or await fetch_image(tg, item.link)
+
     if dry_run:
-        log.info("[dry-run] %s — %s\n%s", item.source, item.title, text)
+        log.info(
+            "[dry-run] %s — %s\nimage=%s\n%s",
+            item.source,
+            item.title,
+            image or "нет",
+            text,
+        )
         return True
+
+    if image:
+        try:
+            await send_photo(tg, cfg.bot_token, cfg.channel_id, image, text)
+            log.info("Опубликовано (фото): [%s] %s", item.source, item.title)
+            return True
+        except TelegramError as e:
+            log.warning("Фото не ушло (%s) — публикую текстом", e)
+
     try:
         await send_message(tg, cfg.bot_token, cfg.channel_id, text)
     except TelegramError as e:
         log.error("Не удалось опубликовать «%s»: %s", item.title, e)
         return False
-    log.info("Опубликовано: [%s] %s", item.source, item.title)
+    log.info("Опубликовано (текст): [%s] %s", item.source, item.title)
     return True
 
 
@@ -97,7 +114,11 @@ async def main_async(cfg: Config, *, once: bool, dry_run: bool) -> None:
     deadline = None if once else time.monotonic() + cfg.loop_minutes * 60
     cycles = 0
 
-    async with httpx.AsyncClient(timeout=30.0) as tg:
+    async with httpx.AsyncClient(
+        timeout=30.0,
+        follow_redirects=True,
+        headers={"User-Agent": USER_AGENT},
+    ) as tg:
         while True:
             started = time.monotonic()
             try:

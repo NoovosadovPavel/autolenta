@@ -1,9 +1,11 @@
-"""Загрузка и разбор RSS-лент."""
+"""Загрузка и разбор RSS-лент, добыча картинки статьи."""
 
 from __future__ import annotations
 
 import asyncio
 import calendar
+import html as html_lib
+import re
 from dataclasses import dataclass
 
 import feedparser
@@ -17,6 +19,14 @@ USER_AGENT = (
 )
 MAX_PER_FEED = 20
 
+OG_PATTERNS = [
+    r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)',
+    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image',
+    r'<meta[^>]+property=["\']og:image:url["\'][^>]+content=["\']([^"\']+)',
+    r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)',
+    r'<link[^>]+rel=["\']image_src["\'][^>]+href=["\']([^"\']+)',
+]
+
 
 @dataclass(frozen=True)
 class Item:
@@ -25,6 +35,7 @@ class Item:
     summary: str
     link: str
     published_ts: float
+    image: str = ""
 
 
 def _entry_ts(entry: dict) -> float:
@@ -33,6 +44,23 @@ def _entry_ts(entry: dict) -> float:
         if struct:
             return float(calendar.timegm(struct))
     return 0.0
+
+
+def _entry_image(entry: dict) -> str:
+    """Картинка из самой ленты: media:content, enclosure или link с type=image/*."""
+    for key in ("media_content", "media_thumbnail"):
+        for media in entry.get(key) or []:
+            url = (media.get("url") or "").strip()
+            if url.startswith("http"):
+                return url
+    enclosure = entry.get("enclosure") or {}
+    if (enclosure.get("type") or "").startswith("image") and enclosure.get("href"):
+        return enclosure["href"].strip()
+    for link in entry.get("links") or []:
+        href = (link.get("href") or "").strip()
+        if (link.get("type") or "").startswith("image") and href.startswith("http"):
+            return href
+    return ""
 
 
 async def _fetch_feed(
@@ -55,9 +83,29 @@ async def _fetch_feed(
                 summary=entry.get("summary") or entry.get("description") or "",
                 link=link,
                 published_ts=_entry_ts(entry),
+                image=_entry_image(entry),
             )
         )
     return items
+
+
+async def fetch_image(client: httpx.AsyncClient, article_url: str) -> str:
+    """og:image / twitter:image со страницы статьи. Ошибки не критичны — вернёт ''."""
+    try:
+        response = await client.get(article_url)
+        if response.status_code != 200:
+            return ""
+        page = response.text
+    except httpx.HTTPError:
+        return ""
+
+    for pattern in OG_PATTERNS:
+        match = re.search(pattern, page, re.I)
+        if match:
+            url = html_lib.unescape(match.group(1).strip())
+            if url.startswith("http"):
+                return url
+    return ""
 
 
 async def fetch_all(timeout: float = 20.0) -> tuple[list[Item], list[str]]:
