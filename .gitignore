@@ -1,0 +1,16 @@
+# секреты и локальное окружение
+.env
+.secrets/
+.venv/
+*.session
+login_state.json
+
+# python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# служебное
+*.log
+state/*.tmp
