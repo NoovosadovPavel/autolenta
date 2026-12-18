@@ -36,8 +36,7 @@ def escape(text: str) -> str:
 def make_post(
     title: str,
     summary: str,
-    link: str,
-    source: str,
+    *,
     max_summary: int = 220,
 ) -> str:
     title = strip_html(title)
@@ -48,8 +47,4 @@ def make_post(
     lines = [f"<b>{escape(title)}</b>"]
     if summary:
         lines += ["", escape(summary)]
-    lines += [
-        "",
-        f'<a href="{html.escape(link, quote=True)}">Читать далее →</a>',
-    ]
     return "\n".join(lines)

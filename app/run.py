@@ -35,7 +35,7 @@ async def _publish(
     *,
     dry_run: bool,
 ) -> bool:
-    text = make_post(item.title, item.summary, item.link, item.source)
+    text = make_post(item.title, item.summary)
     image = item.image or await fetch_image(tg, item.link)
 
     if dry_run:
@@ -57,7 +57,7 @@ async def _publish(
             log.warning("Фото не ушло (%s) — публикую текстом", e)
 
     try:
-        await send_message(tg, cfg.bot_token, cfg.channel_id, text)
+        await send_message(tg, cfg.bot_token, cfg.channel_id, text, button_url=item.link)
     except TelegramError as e:
         log.error("Не удалось опубликовать «%s»: %s", item.title, e)
         return False

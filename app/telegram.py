@@ -62,15 +62,24 @@ async def send_message(
     chat_id: str,
     text: str,
     *,
+    button_url: str | None = None,
     max_attempts: int = 3,
 ) -> dict:
-    """Текстовый пост. Превью ссылки отключено: заголовок и описание уже в тексте."""
-    payload = {
+    """Текстовый пост (fallback, когда нет картинки).
+
+    Превью ссылки отключено, чтобы не дублировать заголовок; ссылка на статью —
+    кнопкой под постом.
+    """
+    payload: dict = {
         "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML",
         "link_preview_options": {"is_disabled": True},
     }
+    if button_url:
+        payload["reply_markup"] = {
+            "inline_keyboard": [[{"text": "Читать далее", "url": button_url}]]
+        }
     return await _call(client, token, "sendMessage", payload, max_attempts=max_attempts)
 
 
