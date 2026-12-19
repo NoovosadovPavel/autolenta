@@ -1,7 +1,9 @@
 name: News bot
 
-# GitHub Actions не умеет cron чаще 5 минут, поэтому запускаем job раз в час,
-# а внутри job крутим цикл опроса лент каждые 60 секунд в течение 58 минут.
+# GitHub не умеет cron чаще 5 минут и сильно задерживает schedule, поэтому:
+#  - job живёт почти 6 часов и внутри опрашивает ленты каждые 60 секунд;
+#  - состояние дедупликации коммитится самим приложением каждые 10 минут,
+#    чтобы падение job не приводило к повторным публикациям.
 on:
   schedule:
     - cron: "0 * * * *"
@@ -17,7 +19,7 @@ concurrency:
 jobs:
   post:
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -34,7 +36,9 @@ jobs:
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           INTERVAL_SECONDS: "60"
           MAX_POSTS_PER_CYCLE: "3"
-        run: python -m app.run --loop-minutes 58
+          MAX_POSTS_PER_HOUR: "12"
+          STATE_PUSH: "1"
+        run: python -m app.run --loop-minutes 350
       - name: Commit seen state
         if: always()
         run: |

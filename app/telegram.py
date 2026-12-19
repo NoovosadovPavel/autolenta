@@ -17,8 +17,9 @@ async def _call(
     client: httpx.AsyncClient,
     token: str,
     method: str,
-    payload: dict,
     *,
+    payload: dict | None = None,
+    files: dict | None = None,
     max_attempts: int = 3,
 ) -> dict:
     url = f"{API_BASE}/bot{token}/{method}"
@@ -26,7 +27,10 @@ async def _call(
 
     for attempt in range(1, max_attempts + 1):
         try:
-            response = await client.post(url, json=payload)
+            if files:
+                response = await client.post(url, data=payload, files=files)
+            else:
+                response = await client.post(url, json=payload)
         except httpx.HTTPError as e:
             last_error = f"{type(e).__name__}: {e}"
             await asyncio.sleep(2**attempt)
@@ -65,7 +69,7 @@ async def send_message(
     button_url: str | None = None,
     max_attempts: int = 3,
 ) -> dict:
-    """Текстовый пост (fallback, когда нет картинки).
+    """Текстовый пост (fallback, когда картинки нет).
 
     Превью ссылки отключено, чтобы не дублировать заголовок; ссылка на статью —
     кнопкой под постом.
@@ -80,23 +84,34 @@ async def send_message(
         payload["reply_markup"] = {
             "inline_keyboard": [[{"text": "Читать далее", "url": button_url}]]
         }
-    return await _call(client, token, "sendMessage", payload, max_attempts=max_attempts)
+    return await _call(client, token, "sendMessage", payload=payload, max_attempts=max_attempts)
 
 
 async def send_photo(
     client: httpx.AsyncClient,
     token: str,
     chat_id: str,
-    photo_url: str,
+    photo: bytes,
     caption: str,
     *,
     max_attempts: int = 3,
 ) -> dict:
-    """Пост с картинкой: фото + подпись (HTML). Ссылка в подписи кликабельна, превью нет."""
+    """Пост с картинкой: загружаем файл напрямую (multipart), а не ссылкой.
+
+    Загрузка файлом обходит hotlink-защиту сайтов: Telegram не умеет передавать
+    Referer и на таких картинках получает 403.
+    """
     payload = {
         "chat_id": chat_id,
-        "photo": photo_url,
         "caption": caption,
         "parse_mode": "HTML",
     }
-    return await _call(client, token, "sendPhoto", payload, max_attempts=max_attempts)
+    files = {"photo": ("photo.jpg", photo, "image/jpeg")}
+    return await _call(
+        client,
+        token,
+        "sendPhoto",
+        payload=payload,
+        files=files,
+        max_attempts=max_attempts,
+    )

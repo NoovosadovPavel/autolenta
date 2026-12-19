@@ -5,17 +5,38 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import subprocess
 import time
+from collections import deque
 
 import httpx
 
 from .config import Config, load_config
-from .fetch import USER_AGENT, Item, fetch_all, fetch_image
+from .fetch import USER_AGENT, Item, fetch_all, resolve_image
 from .format import make_post
 from .store import SeenStore, load_seen, normalize_link, save_seen
 from .telegram import TelegramError, send_message, send_photo
 
 log = logging.getLogger("autolenta")
+
+
+class RateLimiter:
+    """Не больше N публикаций в час: защита от лавины после простоя."""
+
+    def __init__(self, per_hour: int) -> None:
+        self.per_hour = per_hour
+        self.stamps: deque[float] = deque()
+
+    def allow(self) -> bool:
+        if self.per_hour <= 0:
+            return True
+        now = time.time()
+        while self.stamps and now - self.stamps[0] > 3600:
+            self.stamps.popleft()
+        return len(self.stamps) < self.per_hour
+
+    def hit(self) -> None:
+        self.stamps.append(time.time())
 
 
 def _fresh(items: list[Item], max_age_hours: float) -> list[Item]:
@@ -36,14 +57,14 @@ async def _publish(
     dry_run: bool,
 ) -> bool:
     text = make_post(item.title, item.summary)
-    image = item.image or await fetch_image(tg, item.link)
+    image = await resolve_image(tg, item)
 
     if dry_run:
         log.info(
-            "[dry-run] %s — %s\nimage=%s\n%s",
+            "[dry-run] %s — %s\nimage=%s байт\n%s",
             item.source,
             item.title,
-            image or "нет",
+            len(image),
             text,
         )
         return True
@@ -71,6 +92,7 @@ async def run_cycle(
     tg: httpx.AsyncClient,
     *,
     dry_run: bool,
+    limiter: RateLimiter | None = None,
     max_age_hours: float = 48.0,
 ) -> int:
     items, errors = await fetch_all()
@@ -85,6 +107,8 @@ async def run_cycle(
             store.add(normalize_link(item.link))
         log.info("Первый запуск: ленты дали %d записей, публикую самую свежую", len(items))
         await _publish(cfg, tg, items[0], dry_run=dry_run)
+        if limiter:
+            limiter.hit()
         return 1
 
     new_items: list[Item] = []
@@ -100,19 +124,50 @@ async def run_cycle(
     for item in new_items:
         if posted >= cfg.max_posts_per_cycle:
             break
+        if limiter and not limiter.allow():
+            log.info(
+                "Достигнут лимит %d постов в час — остальное в следующих циклах",
+                limiter.per_hour,
+            )
+            break
         if await _publish(cfg, tg, item, dry_run=dry_run):
             posted += 1
             store.add(normalize_link(item.link))
+            if limiter:
+                limiter.hit()
 
     if posted:
         log.info("Цикл: опубликовано %d из %d новых", posted, len(new_items))
     return posted
 
 
+async def _commit_state(state_file: str) -> None:
+    """Коммитит состояние в репозиторий, чтобы падение job не потеряло дедупликацию."""
+
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(args, capture_output=True, text=True, check=False)
+
+    git("config", "user.name", "github-actions[bot]")
+    git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
+    git("add", state_file)
+    if git("diff", "--cached", "--quiet").returncode == 0:
+        return
+    git("commit", "-m", "chore: update seen state [skip ci]")
+    git("pull", "--rebase", "--autostash")
+    result = git("push")
+    if result.returncode == 0:
+        log.info("Состояние закоммичено в репозиторий")
+    else:
+        log.warning("Не удалось запушить состояние: %s", (result.stderr or "")[:200])
+
+
 async def main_async(cfg: Config, *, once: bool, dry_run: bool) -> None:
     store = SeenStore(load_seen(cfg.state_file)) if not dry_run else SeenStore([])
     deadline = None if once else time.monotonic() + cfg.loop_minutes * 60
+    limiter = RateLimiter(cfg.max_posts_per_hour)
     cycles = 0
+    total = 0
+    last_push = time.monotonic()
 
     async with httpx.AsyncClient(
         timeout=30.0,
@@ -122,13 +177,16 @@ async def main_async(cfg: Config, *, once: bool, dry_run: bool) -> None:
         while True:
             started = time.monotonic()
             try:
-                await run_cycle(cfg, store, tg, dry_run=dry_run)
+                total += await run_cycle(cfg, store, tg, dry_run=dry_run, limiter=limiter)
             except Exception:  # noqa: BLE001
                 log.exception("Цикл упал с ошибкой — продолжаю")
             cycles += 1
 
             if not dry_run:
                 save_seen(cfg.state_file, store.links, cfg.max_seen)
+                if cfg.state_push and time.monotonic() - last_push >= 600:
+                    await _commit_state(cfg.state_file)
+                    last_push = time.monotonic()
 
             if once or (deadline is not None and time.monotonic() >= deadline):
                 break
@@ -136,7 +194,7 @@ async def main_async(cfg: Config, *, once: bool, dry_run: bool) -> None:
             elapsed = time.monotonic() - started
             await asyncio.sleep(max(1.0, cfg.interval_seconds - elapsed))
 
-    log.info("Завершено: циклов=%d, в памяти ссылок=%d", cycles, len(store))
+    log.info("Завершено: циклов=%d, постов=%d, в памяти ссылок=%d", cycles, total, len(store))
 
 
 def main() -> None:
@@ -162,6 +220,8 @@ def main() -> None:
             interval_seconds=cfg.interval_seconds,
             loop_minutes=args.loop_minutes,
             max_posts_per_cycle=cfg.max_posts_per_cycle,
+            max_posts_per_hour=cfg.max_posts_per_hour,
+            state_push=cfg.state_push,
             state_file=cfg.state_file,
             max_seen=cfg.max_seen,
         )

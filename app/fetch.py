@@ -5,19 +5,24 @@ from __future__ import annotations
 import asyncio
 import calendar
 import html as html_lib
+import logging
 import re
 from dataclasses import dataclass
 
 import feedparser
 import httpx
 
+from .media import to_jpeg
 from .sources import FEEDS
+
+log = logging.getLogger("autolenta")
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/125.0 Safari/537.36"
 )
 MAX_PER_FEED = 20
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
 
 OG_PATTERNS = [
     r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)',
@@ -89,8 +94,7 @@ async def _fetch_feed(
     return items
 
 
-async def fetch_image(client: httpx.AsyncClient, article_url: str) -> str:
-    """og:image / twitter:image со страницы статьи. Ошибки не критичны — вернёт ''."""
+async def _og_image(client: httpx.AsyncClient, article_url: str) -> str:
     try:
         response = await client.get(article_url)
         if response.status_code != 200:
@@ -106,6 +110,49 @@ async def fetch_image(client: httpx.AsyncClient, article_url: str) -> str:
             if url.startswith("http"):
                 return url
     return ""
+
+
+async def _download_image(
+    client: httpx.AsyncClient, url: str, referer: str
+) -> bytes:
+    """Скачивает картинку с Referer: часть сайтов без него отдаёт 403."""
+    try:
+        response = await client.get(url, headers={"Referer": referer})
+    except httpx.HTTPError as e:
+        log.warning("Картинка не скачалась (%s): %s", type(e).__name__, e)
+        return b""
+
+    if response.status_code != 200:
+        log.warning("Картинка: HTTP %s (%s)", response.status_code, url[:80])
+        return b""
+    if not response.headers.get("content-type", "").startswith("image/"):
+        log.warning("Картинка: не image/* (%s)", response.headers.get("content-type"))
+        return b""
+    if len(response.content) > MAX_IMAGE_BYTES:
+        log.warning("Картинка больше %d МБ — пропускаю", MAX_IMAGE_BYTES // 1024 // 1024)
+        return b""
+    return response.content
+
+
+async def resolve_image(client: httpx.AsyncClient, item: Item) -> bytes:
+    """Готовые байты JPEG для загрузки в Telegram. Пусто — картинки нет.
+
+    Сначала og:image со страницы (обычно уже оптимизирован), потом ссылка из ленты.
+    Скачиваем сами, потому что Telegram не передаёт Referer и получает 403
+    на сайтах с hotlink-защитой.
+    """
+    candidates: list[str] = []
+    og = await _og_image(client, item.link)
+    if og:
+        candidates.append(og)
+    if item.image and item.image not in candidates:
+        candidates.append(item.image)
+
+    for url in candidates:
+        data = await _download_image(client, url, item.link)
+        if data:
+            return await asyncio.to_thread(to_jpeg, data)
+    return b""
 
 
 async def fetch_all(timeout: float = 20.0) -> tuple[list[Item], list[str]]:
