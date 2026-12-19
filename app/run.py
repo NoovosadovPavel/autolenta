@@ -145,7 +145,9 @@ async def _commit_state(state_file: str) -> None:
     """Коммитит состояние в репозиторий, чтобы падение job не потеряло дедупликацию."""
 
     def git(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(args, capture_output=True, text=True, check=False)
+        return subprocess.run(
+            ["git", *args], capture_output=True, text=True, check=False
+        )
 
     git("config", "user.name", "github-actions[bot]")
     git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
@@ -185,7 +187,10 @@ async def main_async(cfg: Config, *, once: bool, dry_run: bool) -> None:
             if not dry_run:
                 save_seen(cfg.state_file, store.links, cfg.max_seen)
                 if cfg.state_push and time.monotonic() - last_push >= 600:
-                    await _commit_state(cfg.state_file)
+                    try:
+                        await _commit_state(cfg.state_file)
+                    except Exception:  # noqa: BLE001
+                        log.exception("Не удалось закоммитить состояние — продолжаю работу")
                     last_push = time.monotonic()
 
             if once or (deadline is not None and time.monotonic() >= deadline):
